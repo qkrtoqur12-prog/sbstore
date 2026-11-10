@@ -13,7 +13,11 @@ USE_REFINE = False
 # 위탁판매라 같은 상품을 여러 판매자가 같은 이름으로 팔기 때문에, 원래 단어보다 검색량이 적더라도
 # 실제로 충분히 검색되는 다른 이름이면 바꿔서 상품명이 겹치지 않게 하는 것이 목적 (사용자 결정, 2026-09-30).
 # 후보는 1차 호출에서 같이 받고(추가 AI 호출 없음), 교체 여부는 네이버 검색량으로 코드가 판단한다. (예: 스테이플러 -> 호치키스)
-USE_SYNONYM_SWAP = True
+# 2026-11-10: 사용자 피드백으로 기본 비활성화. 검색량만 보고 바꾸면 커터기 -> 절단기, 요거트볼 -> 아이스볼, 다용도꽂이 -> 쟁반처럼
+# 이름이 비슷하거나 연관된 '다른 물건'으로 가는 사고가 반복됐다(정확도 > 겹치지 않기). 코드로는 같은 물건인지 확인할 방법이 없다.
+USE_SYNONYM_SWAP = False
+# 같은 이유로 상위 모델(Sonnet) 재작명도 기본 비활성화 (커튼링 -> 커튼집게 커튼링처럼 다른 물건 단어를 끼워 넣음)
+USE_SONNET_DIFFERENTIATE = False
 SWAP_MIN_VOLUME = 500    # 후보 월 검색량이 500 이상이면 교체 (원래 단어보다 적어도 됨)
 ADDED_WORD_MIN_VOLUME = 100  # 원본과 상관없이 덧붙인 단어는 월 검색량이 이 미만이면 뺀다
 ALT_NEW_WORD_MIN_VOLUME = 100  # 대안 상품명에 새로 들어간 단어는 월 검색량이 이 이상이어야 쓴다 (실제 검색어여야 고객에게 도달)
@@ -81,11 +85,73 @@ def _spelling_variants(word: str, limit: int = 4) -> list[str]:
     return variants[:limit]
 
 
+# 상품 종류가 아니라 구성/수량을 말하는 끝말 (컬러네임텍 (4색 구성) -> 구성이 아니라 컬러네임텍이 핵심 명사)
+_TAIL_WORDS = {"구성", "세트", "묶음", "입", "개입", "수량", "종류", "set"}
+
+
 def _head_noun(product_name: str) -> str:
-    """상품명의 마지막 한글/영문 단어 = 보통 상품 종류를 나타내는 핵심 명사 (예: 불꽃 핸들바 -> 핸들바)"""
-    tokens = ["".join(ch for ch in t if ch.isalpha()) for t in product_name.split()]
-    tokens = [t for t in tokens if t]
+    """상품명의 마지막 한글/영문 단어 = 보통 상품 종류를 나타내는 핵심 명사 (예: 불꽃 핸들바 -> 핸들바).
+    괄호 안 설명, 수량, 세트/구성 같은 끝말은 건너뛴다."""
+    plain = re.sub(r"\([^)]*\)", " ", product_name)
+    tokens = ["".join(ch for ch in t if ch.isalpha()) for t in plain.split()]
+    tokens = [t for t in tokens if t and t.lower() not in _TAIL_WORDS]
     return tokens[-1] if tokens else ""
+
+
+# 키워드에 '원본에 없는' 모양/규격/색을 멋대로 붙인 것을 거른다 (아크릴박스 -> 하트아크릴박스, 커튼링 -> 45mm커튼링)
+_SPEC_UNIT = re.compile(r"\d+(\.\d+)?\s*(mm|cm|m|ml|l|g|kg|인치|inch|호|구|단|cc)", re.I)
+_SHAPE_WORDS = (
+    "하트", "별모양", "원형", "사각", "네모", "동그라미", "타원", "삼각", "육각", "스퀘어", "라운드",
+    "대형", "중형", "소형", "초대형", "미니", "슬림", "투명", "블랙", "화이트", "골드", "실버", "핑크", "레드", "블루", "그린",
+    "원목", "우드", "철제", "스텐", "플라스틱", "실리콘", "금속", "메탈",
+    "도자기", "세라믹", "유리", "나무", "대리석", "가죽", "크리스탈", "아크릴",
+)
+
+
+APPEND_MIN_VOLUME = 300  # 병기 폴백으로 덧붙이는 용도/장소 단어가 들어간 검색어의 최소 월 검색량
+
+
+def _modifier_to_append(product_name: str, product_type: str, rows: list[dict]) -> str | None:
+    """AI가 대안 이름을 못 냈거나 검증에서 탈락해 이름이 원본과 겹칠 때, 코드로 덧붙일 용도/장소/대상 단어를 고른다.
+    네이버에서 실제 검색되는 후보 키워드(검색량 높은 순) 중 핵심 명사를 포함하면서 앞뒤에 단어가 붙은 것(책상연필꽂이 등)에서
+    그 붙은 말을 가져온다. 단, 상품 정체 설명(product_type)에도 나오는 말만 쓴다 (서빙트레이처럼 엉뚱한 용도가 붙는 걸 막기 위해).
+    핵심 명사는 바꾸지 않고 앞에 말만 붙이므로 상품 종류는 유지된다."""
+    if not product_type:
+        return None
+    original = _normalize(product_name)
+    type_text = product_type.replace(" ", "").lower()
+    # 마지막 단어가 항상 핵심 명사는 아니므로(스텐 이중컵 무광, 휴지통 5L) 뒤에서부터 구별 단어들을 차례로 핵심 명사 후보로 본다
+    for head in [w.lower() for w in reversed(_distinctive_words(product_name))]:
+        for row in sorted(rows, key=lambda r: r["total"], reverse=True):
+            if row["total"] < APPEND_MIN_VOLUME:
+                break
+            kw = row["keyword"].replace(" ", "").lower()
+            if head not in kw or kw == head:
+                continue
+            leftover = kw.replace(head, "", 1)
+            if len(leftover) < 2 or leftover in original or _invents_spec(leftover, product_name):
+                continue
+            if leftover in type_text:
+                return leftover
+    return None
+
+
+def _strip_invented_attrs(product_name: str, name: str) -> str:
+    """상품명에 원본에 없는 재질/모양/색 단어가 통째로 붙었으면 뺀다 (모던오브제 -> 도자기 모던오브제, 아크릴박스 -> 투명 아크릴박스).
+    원본에 있는 단어는 건드리지 않고, 다 지우면 비는 경우엔 그대로 둔다."""
+    original = _normalize(product_name)
+    kept = [t for t in name.split() if not (t.lower() not in original and any(w == t.lower() for w in _SHAPE_WORDS))]
+    return " ".join(kept) or name
+
+
+def _invents_spec(keyword: str, product_name: str) -> bool:
+    """키워드가 원본 상품명에 없는 규격(숫자+단위)이나 모양/색/소재 단어를 담고 있으면 True"""
+    original = _normalize(product_name)
+    kw = keyword.replace(" ", "").lower()
+    for m in _SPEC_UNIT.finditer(kw):
+        if m.group(0).replace(" ", "") not in original:
+            return True
+    return any(w in kw and w not in original for w in _SHAPE_WORDS)
 
 
 def _keeps_head(product_name: str, name: str) -> bool:
@@ -101,6 +167,7 @@ _GENERIC_WORDS = {
     "프리미엄", "클래식", "데일리", "클린", "디자인", "다기능", "캐릭터", "빈티지", "인테리어", "포인트",
     "전설의", "착한", "인기", "고급", "국산", "가정용", "일반", "장식용소품", "소품", "장식품", "장난감",
     "도구", "보관", "모양", "diy", "만들기", "택1", "랜덤", "색상랜덤", "디자인랜덤",
+    "구성", "구성품", "세트",  # 수량/구성을 말하는 끝말 (컬러네임텍 (4색 구성))
 }
 _QUANTITY = re.compile(r"^\d+(p|ea|개|개입|장|매|쌍|세트|종|구|색|묶음)?$")
 
@@ -255,14 +322,24 @@ class ProductOptimizer:
         """원본과 겹치지 않게 만든 대안 이름을 쓸 수 있는지 검증: 새 단어가 실제로 검색되고(월 100 이상), 과장 표현이 아니고,
         근거 데이터 없는 추측이 아니어야 한다. check_narrow면 원본에 없는 용도로 범위를 좁힌 것(커피바 드립매트)도 거른다.
         (Sonnet이 낸 이름은 판단이 더 정확해서 범위 좁힘 검사를 끈다 - 코드로는 열쇠자물쇠와 드립매트를 구별 못 함)"""
-        alt = _keep_jong(product_name, _drop_invented_quantity(product_name, (alt or "").strip()))
-        if not alt or _only_original_words(product_name, alt) or not has_data:
+        alt = _strip_invented_attrs(product_name, _keep_jong(product_name, _drop_invented_quantity(product_name, (alt or "").strip())))
+        if not alt or _only_original_words(product_name, alt):
+            return None
+        # 상품 종류 명사를 바꾸거나 구별 단어를 지운 대안은 다른 물건일 위험이 커서 쓰지 않는다.
+        # 이 두 검사를 통과하면 원본 단어를 다 유지한 채 단어를 덧붙인 것이라, 연관검색어가 적은 상품(has_data=False)도 허용한다
+        # (덧붙인 단어의 실제 검색량은 아래에서 확인한다)
+        if not _keeps_head(product_name, alt) or _dropped_words(product_name, alt):
             return None
         original = _normalize(product_name)
         new_words = [w for w in _words(alt) if w.lower() not in original and not _QUANTITY.match(w.lower())]
         if not new_words or any(c in w for w in new_words for c in _CLAIM_WORDS):
             return None
-        if check_narrow and _narrows_scope(product_name, name, alt):
+        orig_words = _words(product_name)
+        if any(w in _spelling_variants(o, limit=20) for w in new_words for o in orig_words):
+            return None  # 원본 단어의 ㅐ/ㅔ 오타 표기(종이완충재 -> 종이완충제)는 새 단어가 아니다
+        # 원본 단어를 한 글자도 안 바꾸고 별도 단어로 덧붙인 경우(스텐 이중컵 -> 스텐 이중컵 스텐머그컵)엔 범위 좁힘 검사가 맞지 않는다
+        kept_intact = set(w.lower() for w in _words(product_name) if len(w) >= 2) <= set(w.lower() for w in _words(alt))
+        if check_narrow and not kept_intact and _narrows_scope(product_name, name, alt):
             return None
         rows = await self.naver.get_related_keywords(new_words)
         vol = {r["keyword"].lower(): r["total"] for r in rows}
@@ -312,11 +389,13 @@ class ProductOptimizer:
         candidates = await self.name_generator.generate_candidates(product_name, context)
 
         def guessed(name: str) -> bool:
-            # 근거 데이터가 없는데 원본과 글자가 안 겹치거나(손가락못 -> 네일팁) 핵심 명사를 바꾼 경우(핸들바 -> 핸들커버) = 상품을 추측한 것
-            return not has_data and (
-                not (_bigrams(_normalize(name)) & _bigrams(_normalize(product_name)))
-                or not _keeps_head(product_name, name)
+            # 핵심 명사를 바꾸거나(컬러네임텍 -> 컬러네임펜, 모던오브제 -> 도자기 오브제) 원본 단어를 지운 것 = 상품을 추측한 것.
+            # 연관검색어가 있어도 막는다: 데이터가 있는 상품에서도 연관어에 끌려 다른 물건으로 간 사례가 반복됐다 (2026-11-10).
+            # 근거 데이터가 없을 때는 원본과 글자가 안 겹치는 경우(손가락못 -> 네일팁)도 추측으로 본다.
+            return (
+                not _keeps_head(product_name, name)
                 or bool(_dropped_words(product_name, name))  # 벌레자국 스탬프 -> 벌레 스탬프
+                or (not has_data and not (_bigrams(_normalize(name)) & _bigrams(_normalize(product_name))))
             )
 
         if guessed(candidates["optimized_name"]):
@@ -331,7 +410,9 @@ class ProductOptimizer:
                 candidates = {**retried, "optimized_name": product_name}
         # 원본과 똑같은 이름이 나와도 다시 요청하지 않는다: 재요청해도 대부분 그대로라 비용만 늘었고(20건 중 7번, 건당 약 +1원),
         # 다른 판매자와 이름이 겹치지 않게 하는 역할은 맨 마지막의 동의어 교체가 맡는다 (사용자 결정, 2026-09-30)
-        optimized_name = _keep_jong(product_name, _drop_invented_quantity(product_name, candidates["optimized_name"]))
+        optimized_name = _strip_invented_attrs(
+            product_name, _keep_jong(product_name, _drop_invented_quantity(product_name, candidates["optimized_name"]))
+        )
         # 원본과 상관없이 덧붙인 단어 중 거의 검색되지 않는 말은 뺀다 (자전거 따릉 벨 -> 자전거 벨).
         # 사람도 검색어를 덧붙이므로(계수기, 물기제거) 월 검색량 100 이상이면 남기고, 숫자가 든 규격(23cm, 64G)은 건드리지 않는다.
         added = [w for w in _added_words(product_name, optimized_name) if not any(ch.isdigit() for ch in w)]
@@ -343,7 +424,7 @@ class ProductOptimizer:
                 optimized_name = " ".join(t for t in optimized_name.split() if t not in drop) or optimized_name
             except Exception:
                 pass
-        candidate_keywords = candidates["keywords"]
+        candidate_keywords = [kw for kw in candidates["keywords"] if not _invents_spec(kw, product_name)]
         product_type = candidates.get("product_type", "")
 
         # 네이버 키워드도구는 hint마다 관련성이 느슨한 키워드를 대량으로 반환하므로(수백~수천개),
@@ -387,6 +468,13 @@ class ProductOptimizer:
             if alt:
                 optimized_name, alt_used = alt, True
 
+        # 대안 이름이 없거나 탈락해서 아직 원본과 겹치면, 코드로 검증된 용도/장소 단어를 앞에 덧붙인다 (핵심 명사는 그대로)
+        appended = False
+        if _only_original_words(product_name, optimized_name):
+            modifier = _modifier_to_append(product_name, product_type, relevant_candidates)
+            if modifier:
+                optimized_name, appended = f"{modifier} {optimized_name}", True
+
         name_swap = None
         if USE_SYNONYM_SWAP and has_data:
             try:
@@ -397,7 +485,7 @@ class ProductOptimizer:
         # 그래도 원본과 겹치면 상위 모델(Sonnet)에게 겹치지 않는 이름을 한 번 받는다 (해당 상품만 추가 비용)
         differentiated = False
         # 네이버 데이터가 없는 상품도 부른다: Sonnet이 낸 새 단어는 아래에서 실제 검색량으로 검증하므로 추측 위험이 적다
-        if _only_original_words(product_name, optimized_name) and hasattr(self.name_generator, "differentiate_name"):
+        if USE_SONNET_DIFFERENTIATE and _only_original_words(product_name, optimized_name) and hasattr(self.name_generator, "differentiate_name"):
             try:
                 volumes = ", ".join(f"{r['keyword']}({r['total']})" for r in relevant_candidates[:15])
                 synonyms = ", ".join(candidates.get("same_item_names") or [])
@@ -431,7 +519,7 @@ class ProductOptimizer:
             for row in naver_results:
                 if row["keyword"] in seen:
                     continue
-                if _is_redundant_with_name(row["keyword"], optimized_name):
+                if _is_redundant_with_name(row["keyword"], optimized_name) or _invents_spec(row["keyword"], product_name):
                     continue
                 verified.append(row)
                 seen.add(row["keyword"])
@@ -455,6 +543,8 @@ class ProductOptimizer:
             name_source = "Sonnet 재작명"
         elif alt_used:
             name_source = "대안 이름" + (" → 동의어 교체" if name_swap else "")
+        elif appended:
+            name_source = "연관어 보강"
         elif name_swap:
             name_source = "기본 이름 → 동의어 교체"
         else:
