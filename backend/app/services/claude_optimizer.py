@@ -1,6 +1,6 @@
 import json
 import os
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, BadRequestError
 
 MODEL = "claude-haiku-4-5"
 PRICE_INPUT, PRICE_OUTPUT = 1.0, 5.0  # 달러 / 100만 토큰
@@ -210,10 +210,22 @@ class ClaudeOptimizer:
         except (json.JSONDecodeError, AttributeError):
             return ""
 
+    async def _create_deterministic(self, **kwargs):
+        """temperature=0으로 같은 입력엔 같은 결과를 받는다. (SDK 1.8에 temperature 인자가 없어 extra_body로 전달)
+        API가 temperature를 거부하면(400 'temperature: Extra inputs are not permitted') 값 없이 재시도한다."""
+        if getattr(self, "_temperature_rejected", False):
+            return await self.client.messages.create(**kwargs)
+        try:
+            return await self.client.messages.create(extra_body={"temperature": 0}, **kwargs)
+        except BadRequestError as e:
+            if "temperature" not in str(e):
+                raise
+            self._temperature_rejected = True
+            return await self.client.messages.create(**kwargs)
+
     async def generate_candidates(self, product_name: str, context: str = "") -> dict:
-        resp = await self.client.messages.create(
+        resp = await self._create_deterministic(
             model=MODEL,
-            extra_body={"temperature": 0},  # 같은 입력엔 같은 결과 (SDK 1.8에 temperature 인자가 없어 extra_body로 전달)
             max_tokens=1024,
             # 매번 같은 긴 시스템 프롬프트는 캐싱해서, 연속 처리 시 그 부분을 1/10 가격으로 읽는다
             # (Haiku 4.5는 4,096토큰 이상이어야 캐싱됨 - usage의 cache_read로 실제 적용 여부 확인)
@@ -236,9 +248,8 @@ class ClaudeOptimizer:
 
     async def refine_name(self, product_name: str, draft_name: str, verified_keywords: list[dict], product_type: str = "") -> str:
         keyword_str = ", ".join(f"{k['keyword']}({k['total']})" for k in verified_keywords)
-        resp = await self.client.messages.create(
+        resp = await self._create_deterministic(
             model=MODEL,
-            extra_body={"temperature": 0},  # 같은 입력엔 같은 결과 (SDK 1.8에 temperature 인자가 없어 extra_body로 전달)
             max_tokens=200,
             system=REFINE_SYSTEM_PROMPT,
             messages=[{
