@@ -15,7 +15,10 @@ USE_REFINE = False
 # 후보는 1차 호출에서 같이 받고(추가 AI 호출 없음), 교체 여부는 네이버 검색량으로 코드가 판단한다. (예: 스테이플러 -> 호치키스)
 # 2026-11-10: 사용자 피드백으로 기본 비활성화. 검색량만 보고 바꾸면 커터기 -> 절단기, 요거트볼 -> 아이스볼, 다용도꽂이 -> 쟁반처럼
 # 이름이 비슷하거나 연관된 '다른 물건'으로 가는 사고가 반복됐다(정확도 > 겹치지 않기). 코드로는 같은 물건인지 확인할 방법이 없다.
-USE_SYNONYM_SWAP = False
+# 2026-11-30 사용자 판단: 차별화에는 핵심 명사를 같은 물건의 다른 이름으로 '바꾸는' 것이 가장 효과적이다
+# (덧붙이기/순서 변경은 검색결과가 같고, 빼기는 같은 묶음에 남을 수 있음). 정체가 깨지던 문제(커터기 -> 절단기)는 안전장치로 막고 다시 켠다:
+# AI가 확신한 동의어만, 월 검색량 500 이상, 형태 단어 유지, 범위 변화 없음, 그리고 원래 단어의 연관검색어에 교체어가 실제로 나타날 때만 바꾼다.
+USE_SYNONYM_SWAP = True
 # 같은 이유로 상위 모델(Sonnet) 재작명도 기본 비활성화 (커튼링 -> 커튼집게 커튼링처럼 다른 물건 단어를 끼워 넣음)
 USE_SONNET_DIFFERENTIATE = False
 # 2026-11-30 사용자 피드백: 순서만 바꾸거나 뒤에 키워드 하나만 덧붙이면 네이버 검색결과가 같아서 차별화가 안 된다.
@@ -205,6 +208,8 @@ def _accepted_removals(product_name: str, removed: list | None, product_type: st
     head = _head_noun(product_name, reported).lower()  # 뺀다고 한 단어들을 제외하고 남은 마지막 단어가 핵심 명사
     out = set()
     for w in reported:
+        if w.endswith("용") and w not in _GENERIC_WORDS:
+            continue  # 공업용/업소용/산업용처럼 용도를 알려주는 말은 뺄 수 없다 (공업용 캐리어 손잡이 -> 캐리어손잡이 방지)
         if len(w) >= 2 and w in original and w != head and head not in w and w not in type_text:
             out.add(w)
     return out
@@ -441,6 +446,11 @@ class ProductOptimizer:
             return name, None
         rows = await self.naver.get_related_keywords([core] + alts[:4])
         vol = {r["keyword"]: r["total"] for r in rows}
+        # 같은 상품군이라는 데이터 근거: 원래 단어만으로 조회한 연관검색어에 교체어가 있어야 한다 (AI의 동의어 주장만 믿지 않는다)
+        core_related = {r["keyword"] for r in await self.naver.get_related_keywords([core])}
+        alts = [a for a in alts if a in core_related]
+        if not alts:
+            return name, None
         core_vol = vol.get(core, 0)
         best = max(alts, key=lambda a: vol.get(a, 0))
         best_vol = vol.get(best, 0)
