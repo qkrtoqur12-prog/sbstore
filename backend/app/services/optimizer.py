@@ -27,6 +27,7 @@ USE_SONNET_DIFFERENTIATE = False
 USE_APPEND_DIFFERENTIATION = False
 TRIM_STEM_MAX_VOLUME = 20    # 붙여쓴 단어(알루미늄흡착기)의 월 검색량이 이 미만이면 '검색량 없음'으로 보고 앞부분을 뗀다. (네이버는 '< 10'을 PC 5 + 모바일 5 = 10으로 돌려준다)
 TRIM_SUFFIX_MIN_VOLUME = 100  # 앞부분을 뗀 나머지(흡착기)는 월 검색량이 이 이상이어야 쓴다
+SWAP_MAX_VERIFY = 2      # 모델 검증은 검색량 높은 후보부터 최대 이만큼만 (건당 약 1원)
 SWAP_MIN_VOLUME = 500    # 후보 월 검색량이 500 이상이면 교체 (원래 단어보다 적어도 됨)
 ADDED_WORD_MIN_VOLUME = 100  # 원본과 상관없이 덧붙인 단어는 월 검색량이 이 미만이면 뺀다
 ALT_NEW_WORD_MIN_VOLUME = 100  # 대안 상품명에 새로 들어간 단어는 월 검색량이 이 이상이어야 쓴다 (실제 검색어여야 고객에게 도달)
@@ -418,7 +419,7 @@ class ProductOptimizer:
                 out[i] = f"{best} {tail}".strip()
         return " ".join(out)
 
-    async def _swap_to_popular_synonym(self, name: str, candidates: dict) -> tuple[str, dict | None]:
+    async def _swap_to_popular_synonym(self, name: str, candidates: dict, product_name: str = "") -> tuple[str, dict | None]:
         """상품명의 핵심 명사를, AI가 '완전히 같은 물건'이라고 낸 다른 이름 중 검색량이 확실히 높은 것으로 바꾼다.
         예전 2차 정제는 검색량만 보고 넓은 말/다른 물건으로 바꿔 정확도를 떨어뜨렸으므로(카네이션브로치 -> 꽃브로치, 골드링 -> 금반지)
         후보를 AI가 확신하는 동의어로 한정하고, 월 검색량 500 이상 + 형태 단어 유지 + 범위 변화 없음을 모두 만족할 때만 바꾼다.
@@ -446,17 +447,22 @@ class ProductOptimizer:
             return name, None
         rows = await self.naver.get_related_keywords([core] + alts[:4])
         vol = {r["keyword"]: r["total"] for r in rows}
-        # 같은 상품군이라는 데이터 근거: 원래 단어만으로 조회한 연관검색어에 교체어가 있어야 한다 (AI의 동의어 주장만 믿지 않는다)
-        core_related = {r["keyword"] for r in await self.naver.get_related_keywords([core])}
-        alts = [a for a in alts if a in core_related]
-        if not alts:
-            return name, None
         core_vol = vol.get(core, 0)
-        best = max(alts, key=lambda a: vol.get(a, 0))
-        best_vol = vol.get(best, 0)
-        if best_vol < SWAP_MIN_VOLUME:
+        # 검색량 순으로 후보를 보되, 최종 관문은 별도 모델 검증이다. 네이버 연관성만으로는 캔들워머 -> 캔들홀더 같은 다른 물건을 못 거른다
+        # (2026-11-30 16쌍 측정: 연관검색어 조건은 진짜 동의어 8쌍 중 4쌍만 통과시키고 다른 물건 8쌍 중 1쌍을 통과시킴).
+        # 검증은 'same'일 때만 통과시키고, 모델이 검증을 지원하지 않거나 실패하면 교체하지 않는다.
+        verify = getattr(self.name_generator, "verify_same_item", None)
+        if verify is None:
             return name, None
-        return name.replace(core, best, 1), {"from": core, "to": best, "from_volume": core_vol, "to_volume": best_vol}
+        ranked = [a for a in sorted(alts[:4], key=lambda a: vol.get(a, 0), reverse=True) if vol.get(a, 0) >= SWAP_MIN_VOLUME]
+        for best in ranked[:SWAP_MAX_VERIFY]:
+            try:
+                verdict = await verify(product_name or name, candidates.get("product_type", ""), core, best)
+            except Exception:
+                return name, None
+            if verdict == "same":
+                return name.replace(core, best, 1), {"from": core, "to": best, "from_volume": core_vol, "to_volume": vol.get(best, 0)}
+        return name, None
 
     async def optimize(self, product_name: str) -> dict:
         context, has_data = await self._build_context(product_name)
@@ -564,7 +570,7 @@ class ProductOptimizer:
         name_swap = None
         if USE_SYNONYM_SWAP and has_data:
             try:
-                optimized_name, name_swap = await self._swap_to_popular_synonym(optimized_name, candidates)
+                optimized_name, name_swap = await self._swap_to_popular_synonym(optimized_name, candidates, product_name)
             except Exception:
                 pass  # 교체 실패 시 그대로 사용
 

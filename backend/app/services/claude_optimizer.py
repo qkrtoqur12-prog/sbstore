@@ -91,7 +91,7 @@ Naver Smartstore 상품명 및 키워드 최적화 전문가
 
 # 같은 물건의 다른 이름 (검색량 비교용)
 - core_noun: 최종 상품명에서 상품 종류를 나타내는 핵심 명사를, 상품명에 쓰인 글자 그대로 적으세요. (예: 정원 딸랑이 -> 딸랑이, 바벨 펜홀더 -> 펜홀더)
-- same_item_names: core_noun과 '완전히 같은 물건'을 가리키는 다른 이름을 최대 3개 적으세요. 확실하지 않으면 빈 목록으로 두세요. (예: 딸랑이 -> 종, 워낭 / 펜홀더 -> 펜꽂이, 연필꽂이 / 스테이플러 -> 호치키스)
+- same_item_names: core_noun과 '완전히 같은 물건'을 가리키는 다른 이름을 최대 5개 적으세요. 확실하지 않으면 빈 목록으로 두세요. (예: 딸랑이 -> 종, 워낭 / 펜홀더 -> 펜꽂이, 연필꽂이 / 스테이플러 -> 호치키스)
   다음은 절대 넣지 마세요: 더 넓은 분류(브로치 -> 액세서리, 바스켓 -> 수납함), 범위를 좁힌 말(걸이 -> 수건걸이), 재질/등급이 다른 말(골드링 -> 금반지), 형태가 다른 말(스틱 -> 롤러, 젓가락 -> 집게), 기능이 다른 말(캔들워머(데우는 기구) -> 캔들홀더(받침) X), 함께 쓰는 다른 물건.
 
 # 비슷한 상품 수정 사례 활용
@@ -128,6 +128,15 @@ Naver Smartstore 상품명 및 키워드 최적화 전문가
 아래 JSON 형식으로만 응답하세요. 다른 설명이나 마크다운 코드펜스 없이 순수 JSON만 출력합니다.
 {"product_type": "이 상품이 무엇인지 한 문장", "optimized_name": "최적화된 상품명", "alt_name": "optimized_name과 같은 값", "removed_words": ["원본에서 뺀 브랜드명/불필요한 수식어"], "core_noun": "핵심 명사", "same_item_names": ["같은 물건의 다른 이름"], "keywords": ["키워드1", "키워드2", "..."]}
 """
+
+VERIFY_SYSTEM_PROMPT = """너는 네이버 스마트스토어 상품명 검수자다. 상품명의 단어 A를 B로 바꿔도 '완전히 같은 물건'인지 판정한다.
+구매자가 A로 검색해서 산 물건과 B로 검색해서 산 물건이 사실상 같은 제품이어야 같은 물건이다. 용도, 크기, 기능, 형태, 재질, 구성이 하나라도 다르면 다른 물건이다.
+확신이 없으면 반드시 unsure를 고른다. 틀리게 같다고 하는 것이 가장 나쁜 실수다.
+
+다른 물건의 예(실제 사고 사례): 커터기 -> 절단기 (커터칼 vs 공업용 절단기), 컬러네임텍 -> 컬러네임펜 (이름표 vs 펜), 골드링 -> 금반지 (도금/디자인 반지 vs 순금 반지)
+같은 물건의 예: 스테이플러 -> 호치키스, 커튼링 -> 커튼고리
+
+JSON 한 줄만 출력: {"verdict": "same" 또는 "different" 또는 "unsure", "reason": "한 문장"}"""
 
 REFINE_SYSTEM_PROMPT = """너는 네이버 스마트스토어 상품명을 실제 검색량 데이터로 최종 개선하는 전문가다.
 
@@ -227,6 +236,20 @@ class ClaudeOptimizer:
                 raise
             self._temperature_rejected = True
             return await self.client.messages.create(**kwargs)
+
+    async def verify_same_item(self, product_name: str, product_type: str, core: str, alt: str) -> str:
+        """core를 alt로 바꿔도 같은 물건인지 따로 한 번 더 판정한다 (생성과 다른 프롬프트로 편향을 줄임). 'same'/'different'/'unsure'."""
+        resp = await self._create_deterministic(
+            model=MODEL,
+            max_tokens=150,
+            system=VERIFY_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": "\n".join([
+                f"상품명: {product_name}", f"상품 설명: {product_type or '없음'}", f"A: {core}", f"B: {alt}",
+            ])}],
+        )
+        self._record(resp)
+        raw = "".join(block.text for block in resp.content if block.type == "text")
+        return str(json.loads(_strip_code_fence(raw)).get("verdict", "unsure")).strip().lower()
 
     async def generate_candidates(self, product_name: str, context: str = "") -> dict:
         resp = await self._create_deterministic(
