@@ -133,8 +133,15 @@ VERIFY_SYSTEM_PROMPT = """너는 네이버 스마트스토어 상품명 검수�
 구매자가 A로 검색해서 산 물건과 B로 검색해서 산 물건이 사실상 같은 제품이어야 같은 물건이다. 용도, 크기, 기능, 형태, 재질, 구성이 하나라도 다르면 다른 물건이다.
 확신이 없으면 반드시 unsure를 고른다. 틀리게 같다고 하는 것이 가장 나쁜 실수다.
 
-다른 물건의 예(실제 사고 사례): 커터기 -> 절단기 (커터칼 vs 공업용 절단기), 컬러네임텍 -> 컬러네임펜 (이름표 vs 펜), 골드링 -> 금반지 (도금/디자인 반지 vs 순금 반지)
+다른 물건의 예(실제 사고 사례): 커터기 -> 절단기 (커터칼 vs 공업용 절단기), 컬러네임텍 -> 컬러네임펜 (이름표 vs 펜), 골드링 -> 금반지 (도금/디자인 반지 vs 순금 반지), 다용도꽂이 트레이 -> 쟁반 (책상 정리용 펜 트레이 vs 음식 나르는 쟁반)
+상품명 전체와 상품 설명을 보고 이 상품에서의 뜻으로 판단한다. 단어 사전 뜻이 비슷해도 이 상품에서 쓰이는 용도가 다르면 다른 물건이다.
 같은 물건의 예: 스테이플러 -> 호치키스, 커튼링 -> 커튼고리
+
+JSON 한 줄만 출력: {"verdict": "same" 또는 "different" 또는 "unsure", "reason": "한 문장"}"""
+
+VERIFY_SYSTEM_PROMPT_B = """너는 까다로운 구매자다. 상품명에 적힌 물건을 사려고 A로 검색했다. 판매자가 상품명의 A를 B로 바꿨다.
+B로 올라온 상품을 받았을 때 '내가 찾던 바로 그 물건'이 맞다고 느끼면 same, 조금이라도 용도/크기/모양/재질/쓰임이 다른 물건 같으면 different, 판단이 안 서면 unsure다.
+단어가 비슷해 보여도(트레이와 쟁반, 커터기와 절단기, 필통과 연필꽂이) 이 상품의 쓰임이 다르면 different다. 일반명사끼리 뜻이 넓게 겹치는 정도로는 same이 아니다.
 
 JSON 한 줄만 출력: {"verdict": "same" 또는 "different" 또는 "unsure", "reason": "한 문장"}"""
 
@@ -239,17 +246,18 @@ class ClaudeOptimizer:
 
     async def verify_same_item(self, product_name: str, product_type: str, core: str, alt: str) -> str:
         """core를 alt로 바꿔도 같은 물건인지 따로 한 번 더 판정한다 (생성과 다른 프롬프트로 편향을 줄임). 'same'/'different'/'unsure'."""
-        resp = await self._create_deterministic(
-            model=MODEL,
-            max_tokens=150,
-            system=VERIFY_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": "\n".join([
-                f"상품명: {product_name}", f"상품 설명: {product_type or '없음'}", f"A: {core}", f"B: {alt}",
-            ])}],
-        )
-        self._record(resp)
-        raw = "".join(block.text for block in resp.content if block.type == "text")
-        return str(json.loads(_strip_code_fence(raw)).get("verdict", "unsure")).strip().lower()
+        # 서로 다른 두 프롬프트로 물어서 둘 다 same일 때만 same (하나라도 아니면 그 판정을 돌려준다)
+        content = "\n".join([f"상품명: {product_name}", f"상품 설명: {product_type or '없음'}", f"A: {core}", f"B: {alt}"])
+        for system in (VERIFY_SYSTEM_PROMPT, VERIFY_SYSTEM_PROMPT_B):
+            resp = await self._create_deterministic(
+                model=MODEL, max_tokens=150, system=system, messages=[{"role": "user", "content": content}],
+            )
+            self._record(resp)
+            raw = "".join(block.text for block in resp.content if block.type == "text")
+            verdict = str(json.loads(_strip_code_fence(raw)).get("verdict", "unsure")).strip().lower()
+            if verdict != "same":
+                return verdict
+        return "same"
 
     async def generate_candidates(self, product_name: str, context: str = "") -> dict:
         resp = await self._create_deterministic(

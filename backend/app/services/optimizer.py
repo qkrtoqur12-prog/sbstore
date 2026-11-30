@@ -27,6 +27,10 @@ USE_SONNET_DIFFERENTIATE = False
 USE_APPEND_DIFFERENTIATION = False
 TRIM_STEM_MAX_VOLUME = 20    # 붙여쓴 단어(알루미늄흡착기)의 월 검색량이 이 미만이면 '검색량 없음'으로 보고 앞부분을 뗀다. (네이버는 '< 10'을 PC 5 + 모바일 5 = 10으로 돌려준다)
 TRIM_SUFFIX_MIN_VOLUME = 100  # 앞부분을 뗀 나머지(흡착기)는 월 검색량이 이 이상이어야 쓴다
+# 일반 용기/형태 단어는 쓰임이 상품마다 달라서(트레이 = 펜트레이/쟁반) 사전적 동의어라도 교체하지 않는다
+_GENERIC_CONTAINER_WORDS = {"트레이", "박스", "케이스", "통", "컵", "병", "상자", "바구니", "접시", "그릇", "볼", "용기", "함", "정리함", "보관함"}
+# 교체어로 쓰면 안 되는 상표성 단어 (일반명사처럼 쓰이지만 특정 회사 상표)
+_BRAND_LIKE_WORDS = {"포스트잇", "대일밴드", "크리넥스", "스카치테이프", "지퍼락", "에어팟", "다이소"}
 SWAP_MAX_VERIFY = 2      # 모델 검증은 검색량 높은 후보부터 최대 이만큼만 (건당 약 1원)
 SWAP_MIN_VOLUME = 500    # 후보 월 검색량이 500 이상이면 교체 (원래 단어보다 적어도 됨)
 ADDED_WORD_MIN_VOLUME = 100  # 원본과 상관없이 덧붙인 단어는 월 검색량이 이 미만이면 뺀다
@@ -425,13 +429,13 @@ class ProductOptimizer:
         후보를 AI가 확신하는 동의어로 한정하고, 월 검색량 500 이상 + 형태 단어 유지 + 범위 변화 없음을 모두 만족할 때만 바꾼다.
         (원래 단어보다 검색량이 적어도 바꾼다 - 다른 판매자와 상품명이 겹치지 않게 하는 것이 목적)"""
         core = (candidates.get("core_noun") or "").strip()
-        if len(core) < 2 or core not in name:
+        if len(core) < 2 or core not in name or core in _GENERIC_CONTAINER_WORDS:
             return name, None
         other_words = [w for w in name.replace(core, " ").split() if len(w) >= 2]
         alts = []
         for a in candidates.get("same_item_names") or []:
             a = "".join(str(a).split())
-            if not a or a == core or a in name or core in a or a in core:
+            if not a or a in _BRAND_LIKE_WORDS or a == core or a in name or core in a or a in core:
                 continue  # 같은 말이거나, 범위를 좁히거나(걸이 -> 수건걸이) 넓히는 말은 제외
             if any(w in a for w in other_words):
                 continue  # 상품명의 다른 단어를 품은 말은 중복·범위 변화 (강아지 샤워목줄 -> 강아지 강아지목줄, 멀티탭 거치대 -> 멀티탭 멀티탭정리함)
